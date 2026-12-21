@@ -152,7 +152,7 @@ function originalBackupPath(storagePath) {
     return storagePath.replace(/\.pdf$/i, ' - original.pdf');
 }
 
-/** Vrai si l'original est déjà conservé sous `_originaux/` : le fichier a déjà été recompressé. */
+/** Vrai si l'original est déjà conservé à côté (` - original.pdf`) : le fichier a déjà été recompressé. */
 async function hasBackup(ctx, path, bucket) {
     const url = await signedStorageUrl(ctx, bucket, originalBackupPath(path), 60);
     return Boolean(url);
@@ -164,49 +164,27 @@ async function findByPath(ctx, table, path) {
 }
 
 /**
- * Remplace un fichier de bibliothèque par sa version compressée : l'ancien
- * fichier garde sa ligne, inactive ; le nouveau prend la ligne active. Pour un
- * fichier de dossier simple (`dossier_document_files`), la ligne est mise à jour.
+ * Remplace un fichier de bibliothèque par sa version compressée : le fichier
+ * au chemin d'origine est remplacé par le compressé, la même ligne reste
+ * active (même version, même UUID : le numéro de version ne fait qu'augmenter
+ * et la contrainte `(borrower_document_id, version)` refuserait le doublon),
+ * et seul `size_bytes` change. L'original est conservé à côté, à
+ * ` - original.pdf` (écrit avant ce remplacement). Les pièces du dossier
+ * (`dossier_document_files`) suivent le même chemin : mise à jour en place.
  */
 async function applyReplacement(ctx, file, path, compressedBytes) {
     const owner = file.source === 'permanent'
         ? { table: 'borrower_document_files', column: 'borrower_document_id' }
         : { table: 'dossier_document_files', column: 'dossier_document_id' };
     const rows = await findByPath(ctx, owner.table, path);
-    if (!rows.length) {
-        // Le chemin n'est pas dans la table attendue : on remplace sur place.
-        return { mode: 'in_place' };
-    }
-    if (file.source === 'permanent' && rows[0].borrower_document_id) {
-        const original = rows[0];
-        const nextPath = path.replace(/\.pdf$/i, ` - compresse v${(original.version ?? 1) + 1}.pdf`);
-        if (nextPath === path) throw new Error('Impossible de nommer la version compressée.');
-        await uploadObject(ctx, 'individual-documents', nextPath, compressedBytes).catch(async () => {
-            await uploadObject(ctx, 'enterprise-documents', nextPath, compressedBytes);
-        });
-        await restCall(ctx, `borrower_document_files?id=eq.${original.id}`, {
-            method: 'PATCH',
-            body: { is_active: false },
-            prefer: 'return=minimal'
-        });
-        const created = await restCall(ctx, 'borrower_document_files', {
-            method: 'POST',
-            body: {
-                borrower_document_id: original.borrower_document_id,
-                storage_path: nextPath,
-                original_name: original.original_name,
-                mime_type: 'application/pdf',
-                size_bytes: compressedBytes.byteLength,
-                status: 'Reçu',
-                is_active: true,
-                version: (original.version ?? 1) + 1
-            },
-            prefer: 'return=representation'
-        });
-        await purgeExtraction(ctx, 'dossier-documents', nextPath);
-        return { mode: 'version', newPath: nextPath, newFileId: created?.[0]?.id ?? null };
-    }
-    return { mode: 'in_place' };
+    if (!rows.length) return { mode: 'in_place', fileId: null };
+    const row = rows[0];
+    await restCall(ctx, `${owner.table}?id=eq.${row.id}`, {
+        method: 'PATCH',
+        body: { size_bytes: compressedBytes.byteLength },
+        prefer: 'return=minimal'
+    });
+    return { mode: 'in_place', fileId: row.id };
 }
 
 /** L'extraction indexée est clé par chemin : on la purge pour forcer la relecture. */
@@ -296,7 +274,7 @@ export async function compressDossierFile(ctx, file, options = {}) {
         return { storage_path: path, status: 'would_compress', before, after, pages, gain: Math.round(gain * 100), dpi: settings.dpi, quality: settings.quality };
     }
 
-    // Original sauvegardé sous `_originaux/` avant remplacement au même chemin.
+    // Original sauvegardé à côté (` - original.pdf`), puis remplacement au même chemin.
     const backup = originalBackupPath(path);
     await uploadObject(ctx, downloaded.bucket, backup, downloaded.bytes, true);
     await uploadObject(ctx, downloaded.bucket, path, result.bytes, true);
