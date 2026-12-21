@@ -223,7 +223,7 @@ export async function compressDossierFile(ctx, file, options = {}) {
         return { storage_path: path, status: 'failed', reason: error.message };
     }
     if (!downloaded) return { storage_path: path, status: 'failed', reason: 'fichier introuvable dans le stockage' };
-    const before = downloaded.bytes.byteLength;
+    let before = downloaded.bytes.byteLength;
     if (before > MAX_BYTES) return { storage_path: path, status: 'skipped', reason: 'trop lourd (garde-fou mémoire)' };
 
     let pages;
@@ -244,15 +244,28 @@ export async function compressDossierFile(ctx, file, options = {}) {
     // Un scan déjà relu une fois : l'original est conservé à côté (` - original.pdf`)
     // et le fichier au chemin d'origine est la version compressée. On ne la rasterise
     // pas une seconde fois : le JPEG n'y gagne rien, il perd en qualité.
+    // `reprocess: true` repart de l'original conservé à côté (correctif qualité) :
+    // on le relit, et c'est SON poids qui sert de référence pour le gain.
     const backupUrl = await signedStorageUrl(ctx, downloaded.bucket, originalBackupPath(path), 60);
     if (backupUrl) {
-        // `reprocess: true` (demandé après un correctif qualité) : on repart de
-        // l'original conservé à côté et on le remplace par une compression meilleure.
         if (options.reprocess !== true) {
             return { storage_path: path, status: 'skipped', reason: 'déjà recompressé (original à côté, « - original.pdf »)', before, after: before, pages };
         }
         const original = new Uint8Array(await (await fetch(backupUrl)).arrayBuffer());
+        if (original.byteLength > MAX_BYTES) {
+            return { storage_path: path, status: 'skipped', reason: 'original trop lourd (garde-fou mémoire)', before: original.byteLength, after: before, pages };
+        }
+        try {
+            ({ pages, textChars } = await analysePdf(original));
+        } catch (error) {
+            return { storage_path: path, status: 'failed', reason: `original illisible : ${error.message}`, before: original.byteLength, pages };
+        }
+        const originalVerdict = pdfWeightVerdict({ bytes: original.byteLength, pages, textChars });
+        if (originalVerdict.reason.startsWith('PDF natif')) {
+            return { storage_path: path, status: 'skipped', reason: originalVerdict.reason, before: original.byteLength, after: before, pages };
+        }
         downloaded = { bucket: downloaded.bucket, bytes: original };
+        before = original.byteLength;
     }
 
     let result;
