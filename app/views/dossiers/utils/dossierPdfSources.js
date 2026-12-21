@@ -15,7 +15,12 @@ import { pickActiveFile, resolveDossierDocumentFiles } from './dossierDocumentFi
 export const FUSION_MAIN_CATEGORY = 'opening';
 
 /** Sections du sommaire, dans l'ordre de la fiche. */
-export const PDF_MAIN_SECTIONS = MAIN_CATEGORIES.map(category => ({ code: category.code, title: category.label }));
+export const PDF_MAIN_SECTIONS = MAIN_CATEGORIES
+    // « Documents Mandat » (code `opening`) n'entre pas dans le sommaire du PDF
+    // complet : c'est la rubrique qui garde la fusion elle-même et le mandat,
+    // jamais des pages à recopier. La rubrique reste dans la checklist à l'écran.
+    .filter(category => category.code !== FUSION_MAIN_CATEGORY)
+    .map(category => ({ code: category.code, title: category.label }));
 
 /** Le PDF du dossier lui-même : jamais une source du PDF du dossier. */
 export function isFusionDocument(document) {
