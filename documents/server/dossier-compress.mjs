@@ -24,6 +24,12 @@ const SOURCE_BUCKET = 'dossier-documents';
 const SIGNED_URL_TTL_SECONDS = 300;
 const MAX_BYTES = 80 * 1024 * 1024;
 
+// Si le gain à 200 dpi n'atteint pas le seuil, on relance à l'échelle suivante.
+const GAIN_FALLBACKS = [
+    { dpi: 150, quality: 0.8 },
+    { dpi: 120, quality: 0.8 }
+];
+
 function safePath(value) {
     if (typeof value !== 'string') return null;
     const path = value.trim();
@@ -140,6 +146,12 @@ function originalBackupPath(storagePath) {
     return `_originaux/${storagePath}`;
 }
 
+/** Vrai si l'original est déjà conservé sous `_originaux/` : le fichier a déjà été recompressé. */
+async function hasBackup(ctx, path, bucket) {
+    const url = await signedStorageUrl(ctx, bucket, originalBackupPath(path), 60);
+    return Boolean(url);
+}
+
 async function findByPath(ctx, table, path) {
     const rows = await restCall(ctx, `${table}?${new URLSearchParams({ select: 'id,borrower_document_id,version,is_active,original_name', storage_path: `eq.${path}` })}`);
     return Array.isArray(rows) ? rows : [];
@@ -237,13 +249,32 @@ export async function compressDossierFile(ctx, file, options = {}) {
         return { storage_path: path, status: 'skipped', reason: verdict.reason, before, after: before, pages };
     }
 
+    // Un scan déjà relu une fois (le remplacement a mis le fichier compressé au
+    // même chemin, et l'original est sous `_originaux/`) ne doit pas être
+    // rasterisé une seconde fois : le JPEG n'y gagne rien, il perd en qualité.
+    if (await hasBackup(ctx, path, downloaded.bucket)) {
+        return { storage_path: path, status: 'skipped', reason: 'déjà recompressé (original sous _originaux/)', before, after: before, pages };
+    }
+
     let result;
+    let settings = {
+        dpi: options.dpi ?? PDF_WEIGHT.dpi,
+        quality: options.quality ?? PDF_WEIGHT.quality
+    };
     try {
-        result = await compressPdfBytes(downloaded.bytes, {
-            dpi: options.dpi ?? PDF_WEIGHT.dpi,
-            quality: options.quality ?? PDF_WEIGHT.quality,
-            force: Boolean(options.force)
-        });
+        result = await compressPdfBytes(downloaded.bytes, { ...settings, force: Boolean(options.force) });
+        // Le gain minimum est exigé : sous le seuil à 200 dpi, on retente à l'échelle
+        // suivante (150 dpi, puis 120 dpi) plutôt que de garder l'original au-delà du
+        // seuil — le cas des scans 480 dpi à texte fin.
+        for (const fallback of GAIN_FALLBACKS) {
+            const gainNow = before > 0 ? 1 - result.after / before : 0;
+            if (result.skipped || gainNow >= PDF_WEIGHT.minGain) break;
+            const tried = await compressPdfBytes(downloaded.bytes, { dpi: fallback.dpi, quality: fallback.quality, force: true });
+            if (!tried.skipped && 1 - tried.after / before > gainNow) {
+                result = tried;
+                settings = fallback;
+            }
+        }
     } catch (error) {
         return { storage_path: path, status: 'failed', reason: `Compression impossible : ${error.message}`, before, pages };
     }
@@ -256,7 +287,7 @@ export async function compressDossierFile(ctx, file, options = {}) {
         return { storage_path: path, status: 'skipped', reason: `gain insuffisant (${Math.round(gain * 100)} %)`, before, after, pages };
     }
     if (options.dryRun !== false) {
-        return { storage_path: path, status: 'would_compress', before, after, pages, gain: Math.round(gain * 100) };
+        return { storage_path: path, status: 'would_compress', before, after, pages, gain: Math.round(gain * 100), dpi: settings.dpi, quality: settings.quality };
     }
 
     // Original sauvegardé sous `_originaux/` avant remplacement au même chemin.

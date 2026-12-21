@@ -1,19 +1,34 @@
 // documents/server/pdf-compress-node.mjs
+// Recompression d'un PDF scanné, côté Node : pdf.js dessine chaque page,
+// pdf-lib la recompose en JPEG. Le format de page d'origine est conservé,
+// la couche texte n'existe pas dans un scan.
 //
-// Recompression d'un PDF scanné, côté Node : pdf.js dessine chaque page à
-// 200 dpi, pdf-lib la recompose en JPEG. Le format de page d'origine est
-// conservé, la couche texte n'existe pas dans un scan.
+// Un PDF aux pages numériques (texte par page) n'est pas rendu : le rasteriser
+// dégraderait le document sans rien gagner.
+//
+// Échelle de rendu : c'est la définition RÉELLE de la page qui décide, pas sa
+// largeur en points. Beaucoup de scans sont des images A4 enregistrées à
+// 2480 × 3508 pt (480 dpi) : un facteur « 200 dpi / 72 » les rendrait à
+// ~6900 px de large, trois fois plus grands que la source, et le fichier
+// grossirait au lieu de maigrir. On relit donc à 200 dpi sur la taille A4
+// (1654 × 2339 px) ces pages surdimensionnées, et à leur propre résolution
+// les pages déjà à 200 dpi ou moins (sans jamais dépasser 4000 px de large).
 //
 // Jamais importé par le Worker : le canevas natif n'y existe pas. Les modules
-// canvas et pdf.js sont chargés à la demande pour qu'un simple import ne casse
-// rien dans un environnement sans Node.
+// @napi-rs/canvas et pdf.js sont chargés à la demande pour qu'un simple import
+// ne casse rien dans un environnement sans Node.
 
 import { PDFDocument } from '../../app/vendor/pdf-lib/pdf-lib.esm.mjs';
 import { PDF_WEIGHT, pdfWeightVerdict } from '../shared/pdf-weight.mjs';
 
-// Une page A4 à 200 dpi fait 1654 px de large ; au-delà de cette borne, on
-// réduit l'échelle plutôt que de risquer une allocation mémoire démesurée.
+// Une page A4 logique en points : 595,28 × 841,89. Une page de scan monte
+// jusqu'à ~480 dpi réels ; au-delà de cette largeur, on ne relit jamais plus
+// grand, quel que soit le DPI demandé.
 const MAX_RENDER_WIDTH = 4000;
+
+/** Dimensions A4 en points, sur lesquelles la cible à 200 dpi est calculée. */
+const A4_WIDTH_PT = 595.28;
+const A4_HEIGHT_PT = 841.89;
 
 let rendererCache;
 
@@ -63,17 +78,29 @@ export async function analysePdfBytes(bytes, renderer) {
     }
 }
 
-/** Échelle de rendu : le DPI demandé, borné par la largeur maximale. */
-function scaleFor(widthPt, dpi) {
-    const wanted = dpi / 72;
-    const capped = MAX_RENDER_WIDTH / Math.max(1, widthPt);
-    return Math.min(wanted, capped);
+/**
+ * Largeur de rendu d'une page, en pixels.
+ * Cible : `dpi` sur une page A4 — ou sur la page elle-même si elle est plus
+ * petite que A4 en points (une photo de carte d'identité reste à sa taille).
+ * On ne dépasse jamais la largeur réelle de la page source : une page déjà
+ * en 200 dpi ou moins n'est pas suréchantillonnée.
+ */
+function renderWidthFor(widthPt, dpi) {
+    const logicalWidth = Math.min(Math.max(1, widthPt), A4_WIDTH_PT);
+    const wanted = logicalWidth * (dpi / 72);
+    return Math.min(MAX_RENDER_WIDTH, Math.max(1, widthPt), wanted);
 }
 
-/** Une page rendue en JPEG, à la taille d'origine. */
+/** Échelle de rendu effective d'une page pour un DPI donné. */
+export function renderScaleForPage(widthPt, dpi = PDF_WEIGHT.dpi) {
+    const target = renderWidthFor(widthPt, dpi);
+    return target / Math.max(1, widthPt);
+}
+
+/** Une page rendue en JPEG, à la taille d'origine de la page. */
 async function renderPage(renderer, page, output, { dpi, quality }) {
     const base = page.getViewport({ scale: 1 });
-    const viewport = page.getViewport({ scale: scaleFor(base.width, dpi) });
+    const viewport = page.getViewport({ scale: renderScaleForPage(base.width, dpi) });
     const canvas = renderer.createCanvas(Math.ceil(viewport.width), Math.ceil(viewport.height));
     const context = canvas.getContext('2d');
     context.fillStyle = '#ffffff';
@@ -83,6 +110,7 @@ async function renderPage(renderer, page, output, { dpi, quality }) {
     const image = await output.embedJpg(jpeg);
     const target = output.addPage([base.width, base.height]);
     target.drawImage(image, { x: 0, y: 0, width: base.width, height: base.height });
+    return Math.ceil(viewport.width);
 }
 
 /**
@@ -122,3 +150,5 @@ export async function compressPdfBytes(bytes, options = {}) {
     const compressed = await output.save();
     return { skipped: false, verdict, bytes: compressed, before, after: compressed.byteLength, pages: analysis.pages };
 }
+
+export { A4_WIDTH_PT, A4_HEIGHT_PT, MAX_RENDER_WIDTH };
