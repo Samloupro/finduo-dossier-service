@@ -20,7 +20,7 @@
 import { createServer } from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
 
-import { compressDossier } from '../documents/server/dossier-compress.mjs';
+import { compressDossier, QUALITY_FLOOR_DPI } from '../documents/server/dossier-compress.mjs';
 import { generateDossierPdfJob, existingDossierPdfLink } from '../documents/server/dossier-pdf-job.mjs';
 import { signedUser } from '../server/session.mjs';
 
@@ -95,11 +95,16 @@ async function authorize(request) {
 }
 
 async function handleCompress(ctx, body) {
+    const requestedDpi = Number.isFinite(Number(body.dpi)) ? Number(body.dpi) : undefined;
     const options = {
         dryRun: body.dryRun !== false,
         force: body.force === true,
-        dpi: Number.isFinite(Number(body.dpi)) ? Number(body.dpi) : undefined,
-        quality: Number.isFinite(Number(body.quality)) ? Number(body.quality) : undefined
+        // Plancher de qualité : jamais sous 160 dpi, même si l'appelant demande moins.
+        dpi: requestedDpi !== undefined ? Math.max(QUALITY_FLOOR_DPI, requestedDpi) : undefined,
+        quality: Number.isFinite(Number(body.quality)) ? Number(body.quality) : undefined,
+        // `reprocess: true` repart de l'original conservé à côté (` - original.pdf`)
+        // quand la pièce a déjà été compressée par une version précédente.
+        reprocess: body.reprocess === true
     };
     return compressDossier(ctx, body.dossierId.trim(), options);
 }

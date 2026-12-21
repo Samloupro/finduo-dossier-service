@@ -80,27 +80,47 @@ export async function analysePdfBytes(bytes, renderer) {
 
 /**
  * Largeur de rendu d'une page, en pixels.
- * Cible : `dpi` sur une page A4 — ou sur la page elle-même si elle est plus
- * petite que A4 en points (une photo de carte d'identité reste à sa taille).
- * On ne dépasse jamais la largeur réelle de la page source : une page déjà
- * en 200 dpi ou moins n'est pas suréchantillonnée.
+ *
+ * Le point de repère est la page A4 logique (595,28 × 841,89 pt) : c'est elle
+ * qui donne 1654 px à 200 dpi. La page source est comparée à A4 par le RAPPORT
+ * de ses côtés, pas par sa largeur brute. Pourquoi :
+ *   - une page de relevé scanné fait 595 × 842 pt et porte une IMAGE de
+ *     2479 × 3507 px (300 dpi réels). La formule naïve « min(200/72, largeur
+ *     en points) » ne rendait que 595 px : le texte devenait flou à la lecture ;
+ *     elle doit être rendue à 1654 px (A4 à 200 dpi) ;
+ *   - une page de scan enregistrée en points bruts fait 3508 × 2480 pt avec le
+ *     même 2479 × 3507 px : elle ne doit pas être rendue à 6900 px (le fichier
+ *     grossirait de 3 à 4 fois) ; elle aussi vise 1654 px.
+ * Donc : cible = A4 logique au DPI demandé, jamais au-delà de la plus grande
+ * dimension réelle de la page (une photo de carte d'identité garde sa taille).
  */
-function renderWidthFor(widthPt, dpi) {
-    const logicalWidth = Math.min(Math.max(1, widthPt), A4_WIDTH_PT);
-    const wanted = logicalWidth * (dpi / 72);
-    return Math.min(MAX_RENDER_WIDTH, Math.max(1, widthPt), wanted);
+function renderWidthFor(widthPt, heightPt, dpi) {
+    const longSide = Math.max(widthPt, heightPt);
+    const shortSide = Math.min(widthPt, heightPt);
+    const landscape = widthPt > heightPt;
+    const a4Long = A4_HEIGHT_PT;
+    const a4Short = A4_WIDTH_PT;
+    // Page en « points bruts » : ses deux côtés dépassent l'A4 logique.
+    if (longSide > a4Long * 1.05 || shortSide > a4Short * 1.05) {
+        return Math.min(MAX_RENDER_WIDTH, Math.max(1, A4_WIDTH_PT * (dpi / 72)));
+    }
+    // Page réelle : la cible suit sa LARGEUR PHYSIQUE (595 pt → 1654 px à 200 dpi ;
+    // une carte d'identité 400 × 250 pt → 1111 px, sans suréchantillonnage au-delà
+    // de son contenu). Bornée par MAX_RENDER_WIDTH (4000 px, le 300 dpi du A4).
+    const target = widthPt * (dpi / 72);
+    return Math.min(MAX_RENDER_WIDTH, Math.max(1, target));
 }
 
 /** Échelle de rendu effective d'une page pour un DPI donné. */
-export function renderScaleForPage(widthPt, dpi = PDF_WEIGHT.dpi) {
-    const target = renderWidthFor(widthPt, dpi);
+export function renderScaleForPage(widthPt, heightPt = widthPt, dpi = PDF_WEIGHT.dpi) {
+    const target = renderWidthFor(widthPt, heightPt, dpi);
     return target / Math.max(1, widthPt);
 }
 
 /** Une page rendue en JPEG, à la taille d'origine de la page. */
 async function renderPage(renderer, page, output, { dpi, quality }) {
     const base = page.getViewport({ scale: 1 });
-    const viewport = page.getViewport({ scale: renderScaleForPage(base.width, dpi) });
+    const viewport = page.getViewport({ scale: renderScaleForPage(base.width, base.height, dpi) });
     const canvas = renderer.createCanvas(Math.ceil(viewport.width), Math.ceil(viewport.height));
     const context = canvas.getContext('2d');
     context.fillStyle = '#ffffff';

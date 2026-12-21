@@ -10,6 +10,9 @@
 //   - sans `force`, la règle de `pdf-weight.mjs` décide (scan lourd seulement) ;
 //   - avec `force`, un scan est recompressé quel que soit son poids par page,
 //     mais le gain minimum reste exigé (minGain) ;
+//   - la qualité a un plancher : jamais moins de 160 dpi, jamais une qualité
+//     JPEG sous 0,80 ; la réduction passe d'abord par la résolution réelle
+//     (page 300/480 dpi → 200 dpi), pas par un écrasement du JPEG ;
 //   - l'original n'est jamais détruit : le fichier compressé est déposé au même
 //     emplacement (bucket + chemin), l'ancien objet est copié dans
 //     `_originaux/` avant remplacement ;
@@ -24,11 +27,16 @@ const SOURCE_BUCKET = 'dossier-documents';
 const SIGNED_URL_TTL_SECONDS = 300;
 const MAX_BYTES = 80 * 1024 * 1024;
 
-// Si le gain à 200 dpi n'atteint pas le seuil, on relance à l'échelle suivante.
+// Si le gain à 200 dpi n'atteint pas le seuil, on relance à l'échelle suivante,
+// jamais sous le plancher de qualité (QUALITY_FLOOR_DPI) : un texte de relevé
+// bancaire à 8 pt reste illisible à 120 dpi.
 const GAIN_FALLBACKS = [
-    { dpi: 150, quality: 0.8 },
-    { dpi: 120, quality: 0.8 }
+    { dpi: 180, quality: 0.85 },
+    { dpi: 160, quality: 0.85 }
 ];
+
+// La qualité ne descend jamais sous ce plancher (jamais 150/120 dpi : illisible).
+export const QUALITY_FLOOR_DPI = 160;
 
 function safePath(value) {
     if (typeof value !== 'string') return null;
@@ -236,8 +244,15 @@ export async function compressDossierFile(ctx, file, options = {}) {
     // Un scan déjà relu une fois : l'original est conservé à côté (` - original.pdf`)
     // et le fichier au chemin d'origine est la version compressée. On ne la rasterise
     // pas une seconde fois : le JPEG n'y gagne rien, il perd en qualité.
-    if (await hasBackup(ctx, path, downloaded.bucket)) {
-        return { storage_path: path, status: 'skipped', reason: 'déjà recompressé (original à côté, « - original.pdf »)', before, after: before, pages };
+    const backupUrl = await signedStorageUrl(ctx, downloaded.bucket, originalBackupPath(path), 60);
+    if (backupUrl) {
+        // `reprocess: true` (demandé après un correctif qualité) : on repart de
+        // l'original conservé à côté et on le remplace par une compression meilleure.
+        if (options.reprocess !== true) {
+            return { storage_path: path, status: 'skipped', reason: 'déjà recompressé (original à côté, « - original.pdf »)', before, after: before, pages };
+        }
+        const original = new Uint8Array(await (await fetch(backupUrl)).arrayBuffer());
+        downloaded = { bucket: downloaded.bucket, bytes: original };
     }
 
     let result;
