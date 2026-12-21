@@ -141,9 +141,15 @@ async function analysePdf(bytes) {
     }
 }
 
-/** Chemin de sauvegarde de l'original dans le bucket, sans jamais l'écraser. */
+/**
+ * Chemin de sauvegarde de l'original dans le bucket : le préfixe `_originaux/`
+ * est refusé par le Storage Supabase (la Première clé du chemin doit être l'UUID
+ * du client). On range donc l'original sous le même juge, avec un suffixe
+ * ` - original` avant l'extension : `b/type/x.pdf` → `b/type/x - original.pdf`.
+ * Le fichier compressé prend ensuite le chemin d'origine, comme demandé.
+ */
 function originalBackupPath(storagePath) {
-    return `_originaux/${storagePath}`;
+    return storagePath.replace(/\.pdf$/i, ' - original.pdf');
 }
 
 /** Vrai si l'original est déjà conservé sous `_originaux/` : le fichier a déjà été recompressé. */
@@ -249,11 +255,11 @@ export async function compressDossierFile(ctx, file, options = {}) {
         return { storage_path: path, status: 'skipped', reason: verdict.reason, before, after: before, pages };
     }
 
-    // Un scan déjà relu une fois (le remplacement a mis le fichier compressé au
-    // même chemin, et l'original est sous `_originaux/`) ne doit pas être
-    // rasterisé une seconde fois : le JPEG n'y gagne rien, il perd en qualité.
+    // Un scan déjà relu une fois : l'original est conservé à côté (` - original.pdf`)
+    // et le fichier au chemin d'origine est la version compressée. On ne la rasterise
+    // pas une seconde fois : le JPEG n'y gagne rien, il perd en qualité.
     if (await hasBackup(ctx, path, downloaded.bucket)) {
-        return { storage_path: path, status: 'skipped', reason: 'déjà recompressé (original sous _originaux/)', before, after: before, pages };
+        return { storage_path: path, status: 'skipped', reason: 'déjà recompressé (original à côté, « - original.pdf »)', before, after: before, pages };
     }
 
     let result;
