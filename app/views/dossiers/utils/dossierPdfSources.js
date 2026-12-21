@@ -133,6 +133,10 @@ export function collectDossierPdfSources({ docs, permanentDocumentFiles = [], pe
 
     const usable = (docs ?? [])
         .filter(document => document && !isFusionDocument(document))
+        // Une pièce de la rubrique « Documents Mandat » (le mandat client signé,
+        // optionnel) ne fait pas partie du PDF complet du dossier : comme la
+        // fusion elle-même, elle est retirée du sommaire et des pages.
+        .filter(document => document.main_category_code !== FUSION_MAIN_CATEGORY)
         .sort(compareDocuments);
 
     for (const document of usable) {
