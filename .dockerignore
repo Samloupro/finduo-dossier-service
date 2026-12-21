@@ -1,0 +1,7 @@
+node_modules/
+.git/
+.tmp/
+.tmp-*/
+npm-debug.log*
+*.md
+!service-dossier/README.md

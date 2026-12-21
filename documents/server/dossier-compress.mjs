@@ -1,0 +1,316 @@
+// documents/server/dossier-compress.mjs
+//
+// Compression des pièces d'un dossier : le même moteur que
+// `scripts/compress-pdf.mjs` et le navigateur (200 dpi, JPEG 0,8, format de
+// page conservé), mais piloté par identifiant de dossier. C'est ce que fait
+// le service Coolify `/compress` et le script `scripts/compress-dossier-pdfs.mjs`.
+//
+// Règles :
+//   - un PDF natif (texte par page) n'est jamais rasterisé, même avec `force` ;
+//   - sans `force`, la règle de `pdf-weight.mjs` décide (scan lourd seulement) ;
+//   - avec `force`, un scan est recompressé quel que soit son poids par page,
+//     mais le gain minimum reste exigé (minGain) ;
+//   - l'original n'est jamais détruit : le fichier compressé est déposé au même
+//     emplacement (bucket + chemin), l'ancien objet est copié dans
+//     `_originaux/` avant remplacement ;
+//   - simulation par défaut (`dryRun: true`) : rien n'est téléversé ni modifié.
+
+import { compressPdfBytes } from './pdf-compress-node.mjs';
+import { PDF_WEIGHT, pdfWeightVerdict } from '../shared/pdf-weight.mjs';
+import { loadDossierPdfInput } from './dossier-pdf-input.mjs';
+import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
+
+const SOURCE_BUCKET = 'dossier-documents';
+const SIGNED_URL_TTL_SECONDS = 300;
+const MAX_BYTES = 80 * 1024 * 1024;
+
+function safePath(value) {
+    if (typeof value !== 'string') return null;
+    const path = value.trim();
+    if (path.length < 3 || path.length > 400) return null;
+    if (path.startsWith('/') || path.includes('\\') || path.includes('\0')) return null;
+    if (path.split('/').some(segment => segment === '' || segment === '.' || segment === '..')) return null;
+    return path;
+}
+
+function encodePath(storagePath) {
+    return String(storagePath).split('/').map(encodeURIComponent).join('/');
+}
+
+/** Buckets à essayer pour un fichier, comme l'assemblage du PDF. */
+function bucketCandidates(file) {
+    if (file.source === 'permanent' && file.borrower_type === 'Entreprise') {
+        return ['enterprise-documents', 'dossier-documents', 'individual-documents'];
+    }
+    if (file.source === 'permanent') {
+        return ['individual-documents', 'dossier-documents', 'enterprise-documents'];
+    }
+    return [SOURCE_BUCKET, 'enterprise-documents', 'individual-documents'];
+}
+
+async function signedStorageUrl(ctx, bucket, storagePath, expiresIn = SIGNED_URL_TTL_SECONDS) {
+    const response = await fetch(`${ctx.supabaseUrl}/storage/v1/object/sign/${bucket}/${encodePath(storagePath)}`, {
+        method: 'POST',
+        headers: {
+            apikey: ctx.anonKey,
+            Authorization: `Bearer ${ctx.token}`,
+            'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ expiresIn })
+    });
+    if (!response.ok) return null;
+    const payload = await response.json().catch(() => null);
+    const signed = payload?.signedURL ?? payload?.signedUrl ?? '';
+    if (!signed) return null;
+    return signed.startsWith('http') ? signed : `${ctx.supabaseUrl}/storage/v1${signed}`;
+}
+
+async function downloadFile(ctx, file) {
+    for (const bucket of bucketCandidates(file)) {
+        const url = await signedStorageUrl(ctx, bucket, file.storage_path);
+        if (!url) continue;
+        const response = await fetch(url);
+        if (!response.ok) continue;
+        return { bucket, bytes: new Uint8Array(await response.arrayBuffer()) };
+    }
+    return null;
+}
+
+async function uploadObject(ctx, bucket, storagePath, bytes, upsert = true) {
+    const response = await fetch(`${ctx.supabaseUrl}/storage/v1/object/${bucket}/${encodePath(storagePath)}`, {
+        method: 'POST',
+        headers: {
+            apikey: ctx.anonKey,
+            Authorization: `Bearer ${ctx.token}`,
+            'Content-Type': 'application/pdf',
+            'x-upsert': upsert ? 'true' : 'false'
+        },
+        body: bytes
+    });
+    if (!response.ok) {
+        const detail = await response.text().catch(() => '');
+        throw new Error(`Téléversement de « ${storagePath} » impossible (${response.status}) : ${detail.slice(0, 160)}`);
+    }
+}
+
+async function restCall(ctx, path, { method = 'GET', body = undefined, prefer = undefined } = {}) {
+    const headers = { apikey: ctx.anonKey, Authorization: `Bearer ${ctx.token}` };
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    if (prefer) headers.Prefer = prefer;
+    const response = await fetch(`${ctx.supabaseUrl}/rest/v1/${path.replace(/\+/g, '%20')}`, {
+        method,
+        headers,
+        body: body === undefined ? undefined : JSON.stringify(body)
+    });
+    if (!response.ok) {
+        const detail = await response.text().catch(() => '');
+        throw new Error(`Supabase a refusé ${method} ${path.split('?')[0]} (${response.status}) : ${detail.slice(0, 180)}`);
+    }
+    if (response.status === 204) return null;
+    return response.json().catch(() => null);
+}
+
+async function openPdf(bytes) {
+    return getDocument({
+        data: new Uint8Array(bytes),
+        useSystemFonts: false,
+        isEvalSupported: false
+    }).promise;
+}
+
+/** Pages et caractères de texte : le second décide si c'est un PDF natif. */
+async function analysePdf(bytes) {
+    const source = await openPdf(bytes);
+    try {
+        let textChars = 0;
+        for (let number = 1; number <= source.numPages; number += 1) {
+            const page = await source.getPage(number);
+            const content = await page.getTextContent().catch(() => ({ items: [] }));
+            textChars += (content.items ?? []).reduce((total, item) => total + String(item.str ?? '').length, 0);
+            page.cleanup();
+        }
+        return { pages: source.numPages, textChars };
+    } finally {
+        await source.destroy().catch(() => {});
+    }
+}
+
+/** Chemin de sauvegarde de l'original dans le bucket, sans jamais l'écraser. */
+function originalBackupPath(storagePath) {
+    return `_originaux/${storagePath}`;
+}
+
+async function findByPath(ctx, table, path) {
+    const rows = await restCall(ctx, `${table}?${new URLSearchParams({ select: 'id,borrower_document_id,version,is_active,original_name', storage_path: `eq.${path}` })}`);
+    return Array.isArray(rows) ? rows : [];
+}
+
+/**
+ * Remplace un fichier de bibliothèque par sa version compressée : l'ancien
+ * fichier garde sa ligne, inactive ; le nouveau prend la ligne active. Pour un
+ * fichier de dossier simple (`dossier_document_files`), la ligne est mise à jour.
+ */
+async function applyReplacement(ctx, file, path, compressedBytes) {
+    const owner = file.source === 'permanent'
+        ? { table: 'borrower_document_files', column: 'borrower_document_id' }
+        : { table: 'dossier_document_files', column: 'dossier_document_id' };
+    const rows = await findByPath(ctx, owner.table, path);
+    if (!rows.length) {
+        // Le chemin n'est pas dans la table attendue : on remplace sur place.
+        return { mode: 'in_place' };
+    }
+    if (file.source === 'permanent' && rows[0].borrower_document_id) {
+        const original = rows[0];
+        const nextPath = path.replace(/\.pdf$/i, ` - compresse v${(original.version ?? 1) + 1}.pdf`);
+        if (nextPath === path) throw new Error('Impossible de nommer la version compressée.');
+        await uploadObject(ctx, 'individual-documents', nextPath, compressedBytes).catch(async () => {
+            await uploadObject(ctx, 'enterprise-documents', nextPath, compressedBytes);
+        });
+        await restCall(ctx, `borrower_document_files?id=eq.${original.id}`, {
+            method: 'PATCH',
+            body: { is_active: false },
+            prefer: 'return=minimal'
+        });
+        const created = await restCall(ctx, 'borrower_document_files', {
+            method: 'POST',
+            body: {
+                borrower_document_id: original.borrower_document_id,
+                storage_path: nextPath,
+                original_name: original.original_name,
+                mime_type: 'application/pdf',
+                size_bytes: compressedBytes.byteLength,
+                status: 'Reçu',
+                is_active: true,
+                version: (original.version ?? 1) + 1
+            },
+            prefer: 'return=representation'
+        });
+        await purgeExtraction(ctx, 'dossier-documents', nextPath);
+        return { mode: 'version', newPath: nextPath, newFileId: created?.[0]?.id ?? null };
+    }
+    return { mode: 'in_place' };
+}
+
+/** L'extraction indexée est clé par chemin : on la purge pour forcer la relecture. */
+async function purgeExtraction(ctx, bucket, path) {
+    await restCall(ctx, `document_extractions?${new URLSearchParams({ bucket_id: `eq.${bucket}`, storage_path: `eq.${path}` })}`, {
+        method: 'DELETE',
+        prefer: 'return=minimal'
+    }).catch(() => {});
+}
+
+/**
+ * Compresse un seul fichier du dossier. Rend un compte rendu ; ne lève jamais
+ * pour un échec de lecture ou de compression (le fichier reste alors tel quel).
+ * @param {{ supabaseUrl: string, anonKey: string, token: string }} ctx
+ * @param {Object} file - fichier « assemblé » (storage_path, name, id, source, kind_code)
+ * @param {{ dryRun?: boolean, force?: boolean }} options
+ */
+export async function compressDossierFile(ctx, file, options = {}) {
+    const path = safePath(file.storage_path);
+    if (!path) return { storage_path: file.storage_path, status: 'skipped', reason: 'chemin invalide' };
+    if (file.mime_type && file.mime_type !== 'application/pdf' && !file.name?.toLowerCase().endsWith('.pdf')) {
+        return { storage_path: path, status: 'skipped', reason: `pas un PDF (${file.mime_type})` };
+    }
+    let downloaded;
+    try {
+        downloaded = await downloadFile(ctx, file);
+    } catch (error) {
+        return { storage_path: path, status: 'failed', reason: error.message };
+    }
+    if (!downloaded) return { storage_path: path, status: 'failed', reason: 'fichier introuvable dans le stockage' };
+    const before = downloaded.bytes.byteLength;
+    if (before > MAX_BYTES) return { storage_path: path, status: 'skipped', reason: 'trop lourd (garde-fou mémoire)' };
+
+    let pages;
+    let textChars;
+    try {
+        ({ pages, textChars } = await analysePdf(downloaded.bytes));
+    } catch (error) {
+        return { storage_path: path, status: 'failed', reason: `PDF illisible : ${error.message}` };
+    }
+    const verdict = pdfWeightVerdict({ bytes: before, pages, textChars });
+    if (verdict.reason.startsWith('PDF natif')) {
+        return { storage_path: path, status: 'skipped', reason: verdict.reason, before, after: before, pages };
+    }
+    if (!verdict.compress && !options.force) {
+        return { storage_path: path, status: 'skipped', reason: verdict.reason, before, after: before, pages };
+    }
+
+    let result;
+    try {
+        result = await compressPdfBytes(downloaded.bytes, {
+            dpi: options.dpi ?? PDF_WEIGHT.dpi,
+            quality: options.quality ?? PDF_WEIGHT.quality,
+            force: Boolean(options.force)
+        });
+    } catch (error) {
+        return { storage_path: path, status: 'failed', reason: `Compression impossible : ${error.message}`, before, pages };
+    }
+    if (result.skipped) {
+        return { storage_path: path, status: 'skipped', reason: result.verdict.reason, before, after: before, pages };
+    }
+    const after = result.after;
+    const gain = before > 0 ? 1 - after / before : 0;
+    if (gain < PDF_WEIGHT.minGain) {
+        return { storage_path: path, status: 'skipped', reason: `gain insuffisant (${Math.round(gain * 100)} %)`, before, after, pages };
+    }
+    if (options.dryRun !== false) {
+        return { storage_path: path, status: 'would_compress', before, after, pages, gain: Math.round(gain * 100) };
+    }
+
+    // Original sauvegardé sous `_originaux/` avant remplacement au même chemin.
+    const backup = originalBackupPath(path);
+    await uploadObject(ctx, downloaded.bucket, backup, downloaded.bytes, true);
+    await uploadObject(ctx, downloaded.bucket, path, result.bytes, true);
+    const replaced = await applyReplacement(ctx, file, path, result.bytes);
+    await purgeExtraction(ctx, downloaded.bucket, path);
+    return {
+        storage_path: path,
+        bucket: downloaded.bucket,
+        backup,
+        replacement: replaced,
+        status: 'compressed',
+        before,
+        after,
+        pages,
+        gain: Math.round(gain * 100)
+    };
+}
+
+/**
+ * Toutes les pièces d'un dossier, dédoublonnées par chemin.
+ */
+export async function compressDossier(ctx, dossierId, options = {}) {
+    const { sections } = await loadDossierPdfInput(ctx, dossierId);
+    const files = [];
+    const seen = new Set();
+    let skippedFusion = 0;
+    for (const section of sections) {
+        for (const entry of section.entries) {
+            if (entry.name === 'Dossier fusionné') {
+                skippedFusion += 1;
+                continue;
+            }
+            for (const file of entry.files) {
+                if (!file.storage_path || seen.has(file.storage_path)) continue;
+                seen.add(file.storage_path);
+                files.push({ ...file, entry_name: entry.name, section: section.title });
+            }
+        }
+    }
+    const results = [];
+    for (const file of files) {
+        results.push({ name: file.name, entry: file.entry_name, ...(await compressDossierFile(ctx, file, options)) });
+    }
+    const compressed = results.filter(item => item.status === 'compressed' || item.status === 'would_compress');
+    return {
+        dossier_id: dossierId,
+        files: results,
+        count: results.length,
+        compressed: compressed.length,
+        skipped_fusion: skippedFusion,
+        before: results.reduce((total, item) => total + (item.before ?? 0), 0),
+        after: results.reduce((total, item) => total + (item.after ?? item.before ?? 0), 0)
+    };
+}
